@@ -1,0 +1,51 @@
+name: Auto-Redeploy Render on Fish Audio SDK Update
+
+on:
+  schedule:
+    # Check daily at 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  check-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for recent fish-audio-sdk release on PyPI
+        id: check_sdk
+        run: |
+          python3 - << 'EOF'
+          import datetime
+          import json
+          import os
+          import urllib.request
+
+          url = "https://pypi.org/pypi/fish-audio-sdk/json"
+          with urllib.request.urlopen(url, timeout=15) as resp:
+              data = json.load(resp)
+
+          version = data["info"]["version"]
+          files = data["releases"].get(version, [])
+          latest_ts = max(
+              datetime.datetime.fromisoformat(f["upload_time_iso_8601"].replace("Z", "+00:00"))
+              for f in files
+          )
+          age_hours = (datetime.datetime.now(datetime.timezone.utc) - latest_ts).total_seconds() / 3600
+          should_deploy = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" or age_hours <= 25
+
+          print(f"Latest fish-audio-sdk: {version} (released {age_hours:.1f}h ago)")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"deploy={'true' if should_deploy else 'false'}\n")
+              out.write(f"version={version}\n")
+          EOF
+
+      - name: Trigger Render CPU rebuild
+        if: steps.check_sdk.outputs.deploy == 'true'
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "RENDER_DEPLOY_HOOK_URL secret is not set; skipping deploy trigger."
+            exit 0
+          fi
+          curl -fsSL -X POST "$RENDER_DEPLOY_HOOK_URL"
+          echo "Triggered Render CPU deploy for fish-audio-sdk ${{ steps.check_sdk.outputs.version }}"
